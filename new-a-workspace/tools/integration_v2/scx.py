@@ -100,6 +100,16 @@ def proc_start(pid):
     return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
 
 
+def guard_domain_bytes(snapshot, selected, owner_pid):
+    possible, online, allowed = (snapshot[key] for key in
+                                ("possible_cpus", "online_cpus", "process_allowed_cpus"))
+    header = struct.pack("<6IQ", 0x4e415547, 1, max(possible) + 1, len(possible),
+                         owner_pid, os.getuid(), proc_start(owner_pid))
+    masks = b"".join(bytes(int(cpu in mask) for cpu in range(1024))
+                      for mask in map(set, (possible, online, allowed, selected)))
+    return header + masks
+
+
 def p_representatives(plan, selected):
     if plan["architecture"] == "HOMOGENEOUS":
         return []
@@ -227,7 +237,6 @@ def prepare(args, directory, manifest, effective):
     scheduler_manifest = verify_bundle(bundle)
     detected = effective["topology"]["portable_plan"]
     snapshot = detected["snapshot"]
-    possible = snapshot["possible_cpus"]
     online = snapshot["online_cpus"]
     allowed = snapshot["process_allowed_cpus"]
     selected = set(effective["cpus"])
@@ -240,10 +249,7 @@ def prepare(args, directory, manifest, effective):
     topology_bytes, placement = placement_input(detected, selected, args.scheduler_policy)
     topology.write_bytes(topology_bytes)
     domain = output / "guard-domain.bin"
-    domain.write_bytes(struct.pack("<6IQ", 0x4e415547, 1, max(possible)+1, len(possible),
-                                   args.owner_pid, os.getuid(), proc_start(args.owner_pid)) +
-                       b"".join(bytes(int(c in mask) for c in range(1024))
-                                for mask in map(set, (possible, online, allowed, selected))))
+    domain.write_bytes(guard_domain_bytes(snapshot, selected, args.owner_pid))
     domain.chmod(0o600)
     guard_hashes = {"topology_sha256": sha(topology), "domain_sha256": sha(domain)}
     socket = "@newa-v2-" + uuid.uuid4().hex

@@ -58,6 +58,7 @@ static void usage(const char *program)
 		"          --server-exe ELF --marker-elf ELF [-v]\n"
 		"  UID must be a normal user; the loader runs as root with SCHED_NORMAL.\n"
 		"  Use --phase-state-run-id ID for llama_scx_phase_set_v2; otherwise use llama_scx_phase_v1.\n"
+		"  The neutral policy also accepts --no-phase in place of phase marker arguments.\n"
 		"  -v  show libbpf debug messages\n"
 		"  -h  show this help\n", program);
 }
@@ -319,20 +320,22 @@ static int register_child(int client, uid_t uid, const struct stat *server_ident
     if (!error && ug_affinity(tgid, ug.selected, SCHED_EXT)) error = -EPERM;
 	if (error)
 		goto fail;
-	/* Exec can precede the dynamic linker's executable DSO mapping. Wait only at startup. */
-	for (int attempt = 0; attempt < 100; attempt++) {
-		error = marker_is_mapped(tgid, marker_identity);
-		if (error)
-			break;
-		alive = target_alive(pidfd, 10);
-		if (alive <= 0) {
-			error = alive < 0 ? alive : -ESRCH;
-			break;
+	if (phase_program) {
+		/* Exec can precede the dynamic linker's executable DSO mapping. */
+		for (int attempt = 0; attempt < 100; attempt++) {
+			error = marker_is_mapped(tgid, marker_identity);
+			if (error)
+				break;
+			alive = target_alive(pidfd, 10);
+			if (alive <= 0) {
+				error = alive < 0 ? alive : -ESRCH;
+				break;
+			}
 		}
-	}
-	if (error != 1) {
-		error = error < 0 ? error : -ENOENT;
-		goto fail;
+		if (error != 1) {
+			error = error < 0 ? error : -ENOENT;
+			goto fail;
+		}
 	}
 	error = validate_target(tgid, &peer, uid, server_identity);
     if (!error && ug_affinity(tgid, ug.selected, SCHED_EXT)) error = -EPERM;
@@ -346,10 +349,12 @@ static int register_child(int client, uid_t uid, const struct stat *server_ident
 	state->current_phase = LLAMA_SCX_PHASE_UNKNOWN;
 	state->selected_tgid = (__u32)tgid;
 	initialized = true;
-	link = bpf_program__attach_uprobe_opts(phase_program, tgid, marker_path, 0, &options);
-	if (!link) {
-		error = -(errno ?: EIO);
-		goto fail;
+	if (phase_program) {
+		link = bpf_program__attach_uprobe_opts(phase_program, tgid, marker_path, 0, &options);
+		if (!link) {
+			error = -(errno ?: EIO);
+			goto fail;
+		}
 	}
 	alive = target_alive(pidfd, 0);
 	if (alive <= 0 || state->exit_kind) {
@@ -392,15 +397,18 @@ static int stop_target(int pidfd)
 	return alive > 0 ? -ETIMEDOUT : alive;
 }
 
+static bool no_phase;
+
 int main(int argc, char **argv)
 {
-	enum { OPT_UID = 1000, OPT_SOCKET, OPT_SERVER, OPT_MARKER, OPT_RUN };
+	enum { OPT_UID = 1000, OPT_SOCKET, OPT_SERVER, OPT_MARKER, OPT_RUN, OPT_NO_PHASE };
 	static const struct option options[] = {
 		{ "phase-uid", required_argument, NULL, OPT_UID },
 		{ "phase-register-socket", required_argument, NULL, OPT_SOCKET },
 		{ "server-exe", required_argument, NULL, OPT_SERVER },
 		{ "marker-elf", required_argument, NULL, OPT_MARKER },
 		{ "phase-state-run-id", required_argument, NULL, OPT_RUN },
+		{ "no-phase", no_argument, NULL, OPT_NO_PHASE },
 		{ "help", no_argument, NULL, 'h' },
 		{ NULL, 0, NULL, 0 },
 	};
@@ -410,7 +418,7 @@ int main(int argc, char **argv)
 	struct bpf_program *phase_program;
 	struct bpf_link *scheduler_link = NULL, *phase_link = NULL;
 	volatile struct llama_scx_control_state *state = MAP_FAILED;
-	struct stat server_identity, marker_identity;
+	struct stat server_identity, marker_identity = {};
 	char marker_fd_path[64];
 	sigset_t signals;
 	uid_t uid = 0;
@@ -432,6 +440,7 @@ int main(int argc, char **argv)
 		case OPT_SOCKET: socket_name = optarg; break;
 		case OPT_SERVER: server_path = optarg; break;
 		case OPT_MARKER: marker_path = optarg; break;
+		case OPT_NO_PHASE: no_phase = true; break;
         case OPT_RUN:
             if (parse_number(optarg, ULONG_MAX, &value) || !value)
                 return EXIT_FAILURE;
@@ -443,7 +452,12 @@ int main(int argc, char **argv)
 			return option == 'h' ? EXIT_SUCCESS : EXIT_FAILURE;
 		}
 	}
-	if (!uid || uid != ug.uid || !socket_name || !server_path || !marker_path || optind != argc) {
+	if (no_phase && (strcmp(HANDOFF_MODE, "neutral") || marker_path || state_run_id)) {
+		fprintf(stderr, "--no-phase requires neutral without marker arguments\n");
+		return EXIT_FAILURE;
+	}
+	if (!uid || uid != ug.uid || !socket_name || !server_path ||
+	    (!no_phase && !marker_path) || optind != argc) {
 		usage(argv[0]);
 		return EXIT_FAILURE;
 	}
@@ -466,13 +480,19 @@ int main(int argc, char **argv)
 		goto out;
 	}
 	server_fd = open_elf(server_path, true, &server_identity);
-	marker_fd = open_elf(marker_path, false, &marker_identity);
-	if (server_fd < 0 || marker_fd < 0) {
-		error = server_fd < 0 ? server_fd : marker_fd;
+	if (server_fd < 0) {
+		error = server_fd;
 		goto out;
 	}
-	/* Attach through the held marker fd so pathname replacement cannot change its inode. */
-	snprintf(marker_fd_path, sizeof(marker_fd_path), "/proc/self/fd/%d", marker_fd);
+	if (!no_phase) {
+		marker_fd = open_elf(marker_path, false, &marker_identity);
+		if (marker_fd < 0) {
+			error = marker_fd;
+			goto out;
+		}
+		/* Attach through the held marker fd to preserve inode identity. */
+		snprintf(marker_fd_path, sizeof(marker_fd_path), "/proc/self/fd/%d", marker_fd);
+	}
 	listener = open_registration_socket(socket_name);
 	if (listener < 0) {
 		error = listener;
@@ -494,11 +514,12 @@ int main(int argc, char **argv)
 	ops_map = bpf_object__find_map_by_name(object, "llama_ops");
 	phase_program = bpf_object__find_program_by_name(object, state_run_id ? "llama_phase_state_v2" : "llama_phase");
     struct bpf_program *unused = bpf_object__find_program_by_name(object, state_run_id ? "llama_phase" : "llama_phase_state_v2");
-    if (!unused || bpf_program__set_autoload(unused, false)) {
+    if (!unused || !phase_program || bpf_program__set_autoload(unused, false) ||
+        (no_phase && bpf_program__set_autoload(phase_program, false))) {
         error = -EINVAL;
         goto out;
     }
-	if (!data_map || !ops_map || !phase_program ||
+	if (!data_map || !ops_map ||
 	    bpf_map__value_size(data_map) != sizeof(struct llama_scx_control_state) ||
 	    !(bpf_map__map_flags(data_map) & BPF_F_MMAPABLE)) {
 		error = -EINVAL;
@@ -507,7 +528,7 @@ int main(int argc, char **argv)
 	error = bpf_object__load(object);
 	if (error)
 		goto out;
-    if (universal_attest(object)) { error = -EINVAL; goto out; }
+    if (universal_attest(object, no_phase ? 9 : 10)) { error = -EINVAL; goto out; }
     if (state_run_id) {
         __u32 key = 0;
         struct newa_state_receiver initial = { .run_id = state_run_id };
@@ -534,6 +555,8 @@ int main(int argc, char **argv)
 	}
 	if (analysis_monitor()) { error = -EUCLEAN; goto out; }
 	fprintf(stderr, "FULL_GUARD_MONITOR_READY\n");
+	if (no_phase)
+		fprintf(stderr, "NEWA_PHASE_DISABLED\n");
 	fprintf(stderr, "llama_scx: partial weighted-vtime scheduler active; waiting for selected child\n");
 	for (;;) {
 		struct pollfd fds[2] = {
@@ -579,7 +602,8 @@ int main(int argc, char **argv)
 			break;
 		}
 		result = register_child(client, uid, &server_identity, &marker_identity,
-			marker_fd_path, phase_program, state, &phase_link, &pidfd);
+			no_phase ? NULL : marker_fd_path, no_phase ? NULL : phase_program,
+			state, &phase_link, &pidfd);
 		close(client);
 		if (result)
 			fprintf(stderr, "llama_scx: registration rejected: %s\n", strerror(-result));

@@ -17,7 +17,7 @@ static int events_fd = -1;
 static unsigned int mask_cpu_limit;
 #endif
 
-/* Keep the Frozen loader source and lifecycle byte-for-byte unchanged. */
+/* Share the selected-child lifecycle between the diagnostic policies. */
 static int analysis_monitor(void);
 #define main neutral_loader_main
 #define bpf_object__load new_a_object_load
@@ -51,7 +51,8 @@ static int new_a_object_load(struct bpf_object *object)
 		return -errno;
 	if (fread(topology, sizeof(*topology), 1, input) != 1 ||
 #ifdef NEW_A_PREFILL_PAIR
-	    !state_run_id || fread(&placement.prefill_pcore_count, sizeof(__u32), 1, input) != 1 ||
+	    (!no_phase && !state_run_id) ||
+	    fread(&placement.prefill_pcore_count, sizeof(__u32), 1, input) != 1 ||
 	    (placement.prefill_pcore_count && placement.prefill_pcore_count != topology->count[0]) ||
 #endif
 	    fgetc(input) != EOF || ferror(input)) {

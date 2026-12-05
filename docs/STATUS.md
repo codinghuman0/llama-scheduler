@@ -1,5 +1,11 @@
 # Status
 
+## Four-arm CPU contention experiment
+
+The local factorial runner pairs stock and integrated CPU builds with Linux and the same Lite neutral sched_ext object. The neutral loader's explicit markerless route keeps the existing selected-child, identity, affinity, watchdog, and detach checks. Markerless configuration is rejected by phase-dependent loaders.
+
+The Ryzen 5 5500U campaign completed all 64 paired blocks (256 visits), including 128 visits with selected-child sched_ext evidence. The four arms produced identical output token IDs within each block. Integrated llama.cpp on Linux gained 13.35–16.11% cohort output throughput over stock llama.cpp on Linux across the eight load cases. Adding neutral to the integrated runtime changed throughput by −0.31% at ambient and −4.27% at 2x20. The campaign recorded `PRIMARY_CRITERIA_NOT_MET`. All twelve runner and input hashes match the AMD campaign protocol. [Experiment design and commands](FACTORIAL_CONTENTION.ko.md)
+
 ## Intel and AMD release entry point
 
 The public `placement` entry point completed 36 new Ryzen 5 5500U visits on AC, including 24 successful selected-child kernel visits. Eight-request throughput changes against Linux were −0.58% in ambient and −0.63% under cpu25. The separate native m4 `head64` smoke increased throughput by 6.99% in one pair with identical output tokens. [Portable AMD results](../new-a-workspace/experiments/amd-prefill-placement-ac-v1/portable-amd-recheck.md)

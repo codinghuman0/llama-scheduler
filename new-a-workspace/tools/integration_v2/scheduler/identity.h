@@ -31,7 +31,7 @@ out:
     if(fd>=0)close(fd);if(operation>=0)close(operation);if(algorithm>=0)close(algorithm);
     if(!obj){free(universal_object_bytes);universal_object_bytes=NULL;fprintf(stderr,"UNIVERSAL_OBJECT_INTEGRITY_FAILED\n");}return obj;
 }
-static int universal_attest(struct bpf_object *object)
+static int universal_attest(struct bpf_object *object, int expected_count)
 {
     struct bpf_program *program;int count=0;
     fprintf(stderr,"UNIVERSAL_OBJECT_IDENTITY {\"object_sha256\":\"%s\",\"programs\":[",UNIVERSAL_OBJECT_SHA256);
@@ -40,6 +40,6 @@ static int universal_attest(struct bpf_object *object)
         fprintf(stderr,"%s{\"symbol\":\"%s\",\"id\":%u,\"btf_id\":%u,\"type\":%u,\"tag\":\"",count?",":"",bpf_program__name(program),info.id,info.btf_id,info.type);
         for(int i=0;i<8;i++)fprintf(stderr,"%02x",info.tag[i]);fputs("\"}",stderr);count++;
     }
-    fputs("]}\n",stderr);return count==10?0:-1;
+    fputs("]}\n",stderr);return count==expected_count?0:-1;
 }
 #endif

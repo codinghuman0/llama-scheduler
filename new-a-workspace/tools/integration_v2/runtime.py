@@ -134,7 +134,7 @@ def detect(requested):
     return result, profiles
 
 
-def resolve(args, manifest):
+def resolve(args, manifest, *, fixed_resources=None):
     detected, profiles = detect(cpu_list(args.cpus) if args.cpus else None)
     topology = detected["portable_plan"]
     available = topology["cores"]
@@ -146,7 +146,9 @@ def resolve(args, manifest):
         limit, period = map(int, quota.split())
         quota_workers = limit // period
         require(quota_workers >= 1, "cgroup CPU 할당량이 한 코어 미만입니다.")
-    if args.resources == "auto":
+    if fixed_resources is not None:
+        resources = "custom"
+    elif args.resources == "auto":
         if quota_workers is not None:
             reps = reps[:quota_workers]
         if getattr(args, "reserve_controller", False) and set(reps[:6]) == set(topology["snapshot"]["usable_cpus"]):
@@ -156,7 +158,15 @@ def resolve(args, manifest):
             "intel-fixed6" if topology["vendor"] == "Intel" and len(reps) >= 6 else "physical")
     else:
         resources = args.resources
-    if resources == "intel-4-8":
+    if resources == "custom":
+        cpus, compute, batch = fixed_resources
+        require(cpus and len(set(cpus)) == len(cpus) and set(cpus) <= set(reps),
+                "서버 CPU는 사용 가능한 물리 코어 대표를 중복 없이 지정해야 합니다.")
+        compute = len(cpus) if compute is None else compute
+        batch = len(cpus) if batch is None else batch
+        require(1 <= compute <= len(cpus) and 1 <= batch <= len(cpus),
+                "생성 및 배치 스레드 수는 각각 1부터 서버 CPU 수까지 지정하세요.")
+    elif resources == "intel-4-8":
         require(topology["architecture"] == "INTEL_HYBRID" and topology["physical_p_cores"] == 4 and topology["physical_e_cores"] >= 4,
                 "intel-4-8에는 사용 가능한 P코어 4개와 E코어 4개 이상이 필요합니다.")
         proposal = profiles.recommend(detected, e_count=4)
@@ -167,9 +177,12 @@ def resolve(args, manifest):
                 "선택한 프로파일의 CPU 제조사와 사용 가능한 물리 코어 6개 이상이 필요합니다.")
         cpus, compute, batch = sorted(reps[:6]), 5, 6
     else:
+        if getattr(args, "reserve_controller", False) and set(reps) == set(topology["snapshot"]["usable_cpus"]):
+            require(len(reps) > 1, "커널 실험에는 서버와 제어용 논리 CPU가 각각 하나 이상 필요합니다.")
+            reps = reps[:-1]
         cpus, compute, batch = sorted(reps), len(reps), len(reps)
     if quota_workers is not None:
-        require(batch <= quota_workers, "선택한 작업 스레드 수가 cgroup CPU 할당량을 초과합니다.")
+        require(max(compute, batch) <= quota_workers, "선택한 작업 스레드 수가 cgroup CPU 할당량을 초과합니다.")
     allowed = set(topology["snapshot"]["usable_cpus"])
     require(set(cpus) <= allowed, "선택한 CPU가 프로세스에 허용된 범위를 벗어났습니다.")
     cpuinfo = {}
@@ -178,8 +191,10 @@ def resolve(args, manifest):
         if "processor" in fields:
             cpuinfo[int(fields["processor"])] = fields.get("flags", "").split()
     require(all({"avx", "avx2", "fma", "f16c", "sse4_2"} <= set(cpuinfo[c]) for c in cpus), "선택된 CPU에서 AVX2/FMA/F16C/SSE4.2 명령을 모두 사용할 수 없습니다.")
+    fixed6 = resources in ("amd-5-6", "intel-fixed6") or (
+        resources == "custom" and (compute, batch, len(cpus)) == (5, 6, 6))
     policy = args.policy or ("pressure" if research and resources == "amd-5-6" else
-                              "fixed6" if resources in ("amd-5-6", "intel-fixed6") else "phase-fixed")
+                             "fixed6" if fixed6 else "phase-fixed")
     if policy in ("pressure", "fixed5", "fixed6"):
         require((compute, batch) == (5, 6) and len(cpus) == 6, "E 정책은 CPU 6개와 생성/배치 스레드 5/6 구성이 필요합니다.")
     adaptive = None

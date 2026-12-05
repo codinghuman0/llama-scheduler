@@ -178,23 +178,33 @@ def verify_stock():
     return result
 
 
-def configuration(resources, manifest):
+def configuration(args, manifest):
     parser = ArgumentParser()
     runtime.add_configuration(parser)
     parser.set_defaults(action="doctor", relaxed_host_checks=False)
-    options = parser.parse_args(["--resources", resources, "--reserve-controller",
+    options = parser.parse_args(["--resources", args.resources, "--reserve-controller",
                                  "--profile", "unified-conservative", "--pool", "roles", "--transport", "off"])
-    selected = runtime.resolve(options, manifest)
+    fixed = None
+    if args.server_cpus is not None:
+        require(args.resources == "auto", "--server-cpus와 별도 --resources 프로필은 함께 지정할 수 없습니다.")
+        fixed = (runtime.cpu_list(args.server_cpus), args.threads, args.batch_threads)
+    else:
+        require(args.threads is None and args.batch_threads is None,
+                "--threads와 --batch-threads를 지정하려면 --server-cpus가 필요합니다.")
+    selected = runtime.resolve(options, manifest, fixed_resources=fixed)
     selected.pop("run_id")
+    scx.placement_input(selected["topology"]["portable_plan"], set(selected["cpus"]), "neutral")
     return selected
 
 
-def cpu_layout(effective):
+def cpu_layout(effective, load_cpus):
     plan = effective["topology"]["portable_plan"]
     snapshot = plan["snapshot"]
     selected = effective["cpus"]
-    require(len(selected) >= 4, "분산 부하 실험에는 서버용 물리 코어 대표가 최소 네 개 필요합니다.")
-    demand_cpus = list(reversed(selected))[:4]
+    priority = [] if load_cpus is None else [cpu for part in load_cpus.split(",") for cpu in runtime.cpu_list(part)]
+    require(len(priority) <= 4 and len(priority) == len(set(priority)) and set(priority) <= set(selected),
+            "--load-cpus는 서버 CPU 범위의 최대 네 CPU를 중복 없이 지정하세요.")
+    demand_cpus = (priority + [cpu for cpu in reversed(selected) if cpu not in priority])[:4]
     by_rep = {core["representative"]: core for core in plan["cores"]}
     usable = set(snapshot["online_cpus"]) & set(snapshot["process_allowed_cpus"])
     outside = usable - set(selected)
@@ -210,22 +220,31 @@ def cpu_layout(effective):
     return controller, demand_cpus, siblings[:2]
 
 
-def scenarios(effective):
-    controller, cpus, siblings = cpu_layout(effective)
+def scenarios(effective, load_cpus=None):
+    controller, cpus, siblings = cpu_layout(effective, load_cpus)
+    types = {row["representative"]: row["core_type"]
+             for row in effective["topology"]["portable_plan"]["cores"]}
     rows = [{"id": "ambient", "placements": [], "reference": "no-load"}]
+    skipped = {}
     for count, percent in ((1, 12.5), (1, 25), (1, 40), (2, 20), (2, 40), (4, 20)):
-        rows.append({"id": f"{count}x{percent:g}", "reference": "server-mask",
-                     "placements": [{"cpu": c, "percent": percent} for c in cpus[:count]]})
+        name = f"{count}x{percent:g}"
+        if count > len(cpus):
+            skipped[name] = f"서버에 배정된 물리 코어 {len(cpus)}개, 조건에는 {count}개 필요"
+            continue
+        rows.append({"id": name, "reference": "server-mask",
+                     "placements": [{"cpu": c, "percent": percent, "core_type": types[c]} for c in cpus[:count]]})
     if len(siblings) == 2:
         pinned, outside = zip(*siblings)
         # Reuse the same physical cores as the SMT comparison, even on hybrid machines.
         if pinned != tuple(cpus[:2]):
             rows.append({"id": "smt-pair-direct", "reference": "server-mask",
-                         "placements": [{"cpu": cpu, "percent": 20} for cpu in pinned]})
+                         "placements": [{"cpu": cpu, "percent": 20, "core_type": types[cpu]} for cpu in pinned]})
         rows.append({"id": "smt-2x20", "reference": "siblings",
-                     "placements": [{"cpu": cpu, "server_sibling": peer, "percent": 20}
+                     "placements": [{"cpu": cpu, "server_sibling": peer, "percent": 20, "core_type": types[peer]}
                                     for peer, cpu in zip(pinned, outside)]})
-    return controller, rows, ("SMT 피어 두 개 없음" if len(siblings) < 2 else None)
+    else:
+        skipped["smt-2x20"] = "제어 CPU와 겹치지 않는 SMT 형제 CPU 두 개를 확보할 수 없음"
+    return controller, rows, skipped
 
 
 def run_order(rows, blocks):
@@ -241,20 +260,14 @@ def run_order(rows, blocks):
                    "order": list(ORDERS[(idx + slot) % 4])}
 
 
-def host(cpus):
-    supplies = sorted(Path("/sys/class/power_supply").glob("*/online"))
-    power = {p.parent.name: text(p, None) for p in supplies if text(p.parent / "type", None) != "Battery"}
-    cpu_base = Path("/sys/devices/system/cpu")
+def host_identity():
     return {"kernel": os.uname().release, "boot_id": text("/proc/sys/kernel/random/boot_id", None),
-            "allowed": sorted(os.sched_getaffinity(0)), "ac": power,
-            "boost": [text(cpu_base / n, None) for n in ("cpufreq/boost", "intel_pstate/no_turbo")],
-            "cpufreq": {str(cpu): {name: text(cpu_base / f"cpu{cpu}/cpufreq" / name, None)
-                                   for name in ("scaling_governor", "scaling_min_freq", "scaling_max_freq",
-                                                "energy_performance_preference")} for cpu in cpus}}
+            "allowed": sorted(os.sched_getaffinity(0))}
 
 
 def source_hashes():
-    paths = [*sorted(HERE.glob("*.py")), Path(runner.__file__), Path(runtime.__file__), Path(scx.__file__),
+    paths = [Path(__file__), HERE / "analysis.py", HERE / "batch_stream.py", HERE / "cpu_load.py",
+             Path(runner.__file__), Path(runtime.__file__), Path(scx.__file__),
              WS / "tools/intel_experiment.py", Path(FIXTURES), FLAGS, REPO / "scripts/run-factorial-contention.sh",
              WS / "experiments/a-component-scheduler-replication-v1/code/contention.py"]
     return {str(path.relative_to(REPO)): sha(path) for path in paths}
@@ -269,6 +282,8 @@ def prepare(args):
         stock = build_stock(args.baseline_repo.resolve(strict=True))
         runtime.build_runtime(INTEGRATED, "openmp", "state-only", jobs=2, reuse=True)
         integrated = runtime.verify_build(INTEGRATED)
+        effective = configuration(args, integrated)
+        controller, cases, skipped = scenarios(effective, args.load_cpus)
         scheduler_source = [*sorted(scx.CODE.glob("*")), *sorted(scx.SCHEDULER_HEADERS.glob("*.h")),
                             scx.HEADER / "newa-state-abi.h"]
         signature = hashlib.sha256("".join(sha(path) for path in scheduler_source if path.is_file()).encode()).hexdigest()[:12]
@@ -276,15 +291,13 @@ def prepare(args):
         if not scheduler.exists():
             scx.build(scheduler)
         bundle = scx.verify_bundle(scheduler)
-        effective = configuration(args.resources, integrated)
-        controller, cases, smt_skip = scenarios(effective)
         if args.profile == "pilot":
             cases = [c for c in cases if c["id"] in ("ambient", "1x25", "2x20", "4x20")]
         blocks = 2 if args.profile == "pilot" else 8
         schedule = list(run_order(cases, blocks))
         protocol = {"profile": args.profile, "model": str(model), "model_sha256": MODEL_SHA,
-                    "cpu_model": effective["topology"]["summary"]["cpu_model"], "host": host(effective["cpus"]),
-                    "effective": effective, "controller": controller, "loads": cases, "smt_skipped": smt_skip,
+                    "cpu_model": effective["topology"]["summary"]["cpu_model"], "host": host_identity(),
+                    "effective": effective, "controller": controller, "loads": cases, "skipped_loads": skipped,
                     "blocks": blocks, "schedule": schedule, "output_per_request": 64, "request_count": 8,
                     "primary": "cohort_output_tokens / monotonic cohort wall seconds",
                     "primary_cells": ["ambient", "2x20"], "primary_contrast": ["I-S", "I-L"],
@@ -299,9 +312,12 @@ def prepare(args):
         save(out / "protocol.json", protocol)
         (out / "protocol.sha256").write_text(sha(out / "protocol.json") + "\n")
         print(f"사전등록 완료  {len(schedule) * 4}회, 일반 계정 준비만 완료  {out}", flush=True)
-        print(f"서버 CPU {effective['cpus']} / 제어 CPU {controller}", flush=True)
+        print(f"서버 CPU {effective['cpus']} / 생성·배치 스레드 {effective['threads']}/{effective['batch_threads']}"
+              f" / 제어 CPU {controller}", flush=True)
         for case in cases:
-            print(case["id"], [(x["cpu"], x["percent"]) for x in case["placements"]], flush=True)
+            print(case["id"], [(x["cpu"], x["percent"], x["core_type"]) for x in case["placements"]], flush=True)
+        for name, reason in skipped.items():
+            print(f"{name} 생략  {reason}", flush=True)
         print("앱을 닫고 일반 터미널에서 다음 명령을 실행하세요.", flush=True)
         print(shlex.join(["bash", str(REPO / "scripts/run-factorial-contention.sh"), "run", str(out)]))
 
@@ -322,9 +338,14 @@ def verify_protocol(out):
             "B0/I 실행 파일이 사전등록과 다릅니다.")
     bundle = scx.verify_bundle(Path(protocol["bundle"]))
     require(bundle["artifacts"] == protocol["scheduler_artifacts"], "스케줄러 번들이 사전등록과 다릅니다.")
-    require(host(protocol["effective"]["cpus"]) == protocol["host"], "재부팅 또는 CPU/전원 설정 변경이 감지됐습니다. 새로 준비하세요.")
+    verify_host_identity(protocol)
     require(list(run_order(protocol["loads"], protocol["blocks"])) == protocol["schedule"], "실행 순서 계약이 다릅니다.")
     return protocol
+
+
+def verify_host_identity(protocol):
+    require(host_identity() == protocol["host"],
+            "커널, 부팅 세션 또는 허용 CPU 범위가 변경됐습니다. 새로 준비하세요.")
 
 
 def wait_log(path, expected, process, seconds):
@@ -596,13 +617,13 @@ def run(out):
                 for arm in block["order"]:
                     check_applications()
                     machine_guard()
-                    require(host(protocol["effective"]["cpus"]) == protocol["host"], "전원 또는 CPU 설정이 변경됐습니다.")
+                    verify_host_identity(protocol)
                     folder = block_path / arm
                     attempted += 1
                     print(f"{attempted}/{total}  {case['id']}  블록 {block['block']}  {arm}", flush=True)
                     visit(folder, arm, protocol, fixture, case, protocol["output_per_request"])
                     check_applications()
-                    require(host(protocol["effective"]["cpus"]) == protocol["host"], "측정 중 전원 또는 CPU 설정이 변경됐습니다.")
+                    verify_host_identity(protocol)
                     outputs[arm], metrics[arm] = analysis.visit_metrics(folder, fixture, case, protocol["output_per_request"])
                     seal_visit(folder, out, arm, block)
                 require(all(x == outputs[block["order"][0]] for x in outputs.values()), "네 구성의 출력 토큰이 다릅니다.")
@@ -624,7 +645,8 @@ def smoke(out):
     with measurement_lock():
         protocol = verify_protocol(out)
         fixture = frozen_fixtures()["heldout-1"]
-        case = next(case for case in protocol["loads"] if case["id"] == "2x20")
+        cases = {case["id"]: case for case in protocol["loads"]}
+        case = cases.get("2x20") or cases["1x25"]
         trial = Path(tempfile.mkdtemp(dir=out, prefix="linux-smoke-"))
         print(f"기능 점검 경로  {trial}", flush=True)
         outputs = []
@@ -645,6 +667,10 @@ def main():
     plan = sub.add_parser("prepare")
     plan.add_argument("--profile", choices=("pilot", "full"), default="full")
     plan.add_argument("--resources", choices=("auto", "amd-5-6", "intel-4-8", "intel-fixed6", "physical"), default="auto")
+    plan.add_argument("--server-cpus", help="서버에 사용할 물리 코어 대표 CPU 목록 (예: 0,2,4,6,8,9)")
+    plan.add_argument("--threads", type=int, help="생성 스레드 수 (--server-cpus 사용 시)")
+    plan.add_argument("--batch-threads", type=int, help="배치 스레드 수 (--server-cpus 사용 시)")
+    plan.add_argument("--load-cpus", help="부하 배치 우선순위 (예: 8,9,10,11)")
     plan.add_argument("--model", type=Path, default=REPO.parent / "model.gguf")
     plan.add_argument("--baseline-repo", type=Path, default=REPO.parent / "llama.cpp")
     for action in ("run", "smoke", "analyze"):
@@ -681,5 +707,3 @@ def main():
 
 if __name__ == "__main__":
     main_entry(main)
-
-

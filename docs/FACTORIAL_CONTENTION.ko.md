@@ -26,7 +26,14 @@
 | 4x20 | 네 코어 각 20% | 2x40의 목표 수요를 네 코어에 분산 | 10, 8, 6, 4 |
 | smt-2x20 | SMT 형제 논리 CPU 두 개 각 20% | 같은 물리 코어에서 서버와 같은 논리 CPU를 쓰는 경우와 비교 | 11, 9 |
 
-0.4코어와 0.8코어는 목표 CPU 시간의 합이다. 각 worker의 실제 소비량을 요청 구간 양쪽에서 읽고, 실제 소비량을 보고한 뒤 분산 효과를 해석한다. 각 50ms 주기에서 worker가 할당된 CPU 시간을 소비하며 여러 worker의 시작 위상을 일정하게 분산한다. worker는 고정한 논리 CPU와 Linux 기본 정책을 사용한다. 목표와 실제 소비의 차이는 worker당 최대 0.05코어, 같은 블록에서 네 구성 사이의 차이는 worker당 최대 0.04코어로 사전에 고정한다. SMT가 없는 시스템에서는 SMT 조건을 준비할 때 제외하고, 하이브리드 CPU에서 필요하면 같은 물리 코어끼리 비교할 직접 배치 대조를 추가한다.
+0.4코어와 0.8코어는 목표 CPU 시간의 합이다. 각 worker의 실제 소비량을 요청 구간 양쪽에서 읽고, 실제 소비량을 보고한 뒤 분산 효과를 해석한다. 각 50ms 주기에서 worker가 할당된 CPU 시간을 소비하며 여러 worker의 시작 위상을 일정하게 분산한다. worker는 고정한 논리 CPU와 Linux 기본 정책을 사용한다. 목표와 실제 소비의 차이는 worker당 최대 0.05코어, 같은 블록에서 네 구성 사이의 차이는 worker당 최대 0.04코어로 사전에 고정한다.
+
+## 다른 코어 수와 Intel P/E 배치
+
+- `--resources auto`는 감지된 토폴로지에 맞는 기존 프로필을 선택한다. `--resources physical`은 사용 가능한 물리 코어의 대표 CPU를 선택하며, 필요하면 제어용 논리 CPU 하나를 서버 범위 밖에 둔다. Intel의 `intel-fixed6`은 6개 물리 코어의 5/6 스레드 설정이고, `intel-4-8`은 사용 가능한 P코어가 정확히 4개이며 E코어가 4개 이상인 하이브리드 CPU의 4/8 설정이다.
+- 프로필 대신 `--server-cpus LIST`를 주면 물리 코어당 대표 논리 CPU 하나를 선택할 수 있다. 필요하면 `--threads N`, `--batch-threads N`도 지정한다. 생략한 스레드 수는 서버 CPU 수를 사용한다. 예를 들어 토폴로지에서 번호를 확인한 뒤 `--server-cpus 0,2,4,6,8,9 --threads 5 --batch-threads 6 --load-cpus 8,9,6,4`처럼 준비한다. Intel 하이브리드에서는 현재 로더 배치 검증을 위해 서버 마스크에 P코어 대표가 하나 이상 필요하다.
+- `--load-cpus LIST`는 부하를 먼저 줄 서버 CPU를 순서대로 최대 4개 지정한다. 일부만 지정하면 나머지는 서버 CPU의 역순으로 채운다. 같은 조건의 네 조합은 동일한 CPU와 부하를 쓴다. P/E 유형은 사전등록 파일의 토폴로지와 배치 목록에 기록한다. 집중·분산 대조에서 부하 worker의 P/E 유형이 바뀌면 배치 효과에 코어 유형 차이가 포함된다.
+- 서버 물리 코어가 부족한 부하 조건은 사전등록과 결과에서 사유와 함께 생략한다. SMT 형제 CPU를 두 개 확보할 수 있으면 같은 물리 코어의 직접 부하와 비교한다. 기본 `2x20`이 다른 물리 코어를 사용하면 러너가 `smt-pair-direct`를 추가한다. `2x20`을 구성할 수 없는 전체 캠페인의 주 판정은 `PRIMARY_CONDITIONS_UNAVAILABLE`이다.
 
 ## 비교와 측정
 
@@ -45,11 +52,17 @@ bash scripts/run-factorial-contention.sh prepare
 bash scripts/run-factorial-contention.sh apps
 ```
 
-`prepare --profile pilot`은 짧은 탐색 일정으로 별도 폴더를 만든다. 준비가 끝나면 Codex, Discord와 브라우저 등을 직접 닫고 일반 터미널에서 `prepare`가 출력한 `run` 명령을 실행한다. 앱과 기존 부하는 방문 전후에 확인한다. 선택 서버 전용 커널 loader 앞에서만 해당 터미널의 sudo 인증을 사용한다. 제어 프로세스와 배경 부하는 Linux 기본 정책을 사용한다. 실험 동안 AC나 CPU 전원 프로필을 변경하지 않는다. 온도 센서나 고정 여유 공간 수치로 실행을 제한하지 않는다.
+`prepare --profile pilot`은 짧은 탐색 일정으로 별도 폴더를 만든다. 준비가 끝나면 Codex, Discord와 Firefox 등 영향이 큰 앱을 직접 닫고 일반 터미널에서 `prepare`가 출력한 `run` 명령을 실행한다. 앱과 기존 부하는 방문 전후에 확인한다. 선택 서버 전용 커널 loader 앞에서만 해당 터미널의 sudo 인증을 사용한다. 제어 프로세스와 배경 부하는 Linux 기본 정책을 사용한다. 온도, AC, 전원 프로필, governor, 터보, 클럭 및 고정 디스크 여유량은 실행 조건에서 제외한다.
 
 ```bash
 bash scripts/run-factorial-contention.sh run /absolute/prepared/campaign
 bash scripts/run-factorial-contention.sh analyze /absolute/prepared/campaign
 ```
 
-`result-summary.md`에는 절대 처리량과 주 비교를, `results.json`에는 세부 지표와 블록별 대비를 기록한다. 준비 후 재부팅했거나 소스·모델·전원·CPU 설정이 달라졌으면 새로 준비한다. `smoke CAMPAIGN`은 Codex를 켠 상태에서도 일반 Linux 위에서 두 런타임과 분산 부하를 기능 점검할 수 있다.
+`result-summary.md`에는 절대 처리량과 다섯 대비의 변화율·불확실성을, `results.json`에는 세부 지표와 블록별 대비를 기록한다. 준비 후 재부팅했거나 소스·모델·허용 CPU 범위가 달라졌으면 새로 준비한다. `smoke CAMPAIGN`은 Codex를 켠 상태에서도 기본 Linux 위에서 두 런타임과 부하를 짧게 점검할 수 있다.
+
+체크아웃 옆에 같은 `model.gguf`와 고정 B0 커밋이 들어 있는 `llama.cpp` Git 저장소가 필요하다. 얕은 클론으로 커밋이 없으면 upstream에서 해당 커밋을 가져온다. `prepare`는 그 커밋을 별도로 추출해 빌드한다.
+
+```bash
+git -C ../llama.cpp fetch --depth=1 https://github.com/ggml-org/llama.cpp.git 7a2db1a0cf38e5f4eb278a58c3903d295258d0ea
+```

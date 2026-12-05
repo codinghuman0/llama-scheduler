@@ -132,6 +132,8 @@ def summarize_case(blocks, arms, metrics=METRICS):
 def campaign_verdict(protocol, report):
     if report["status"] != "COMPLETE" or protocol["profile"] == "pilot":
         return "ESTIMATE_ONLY"
+    if not all(name in report["cells"] for name in protocol["primary_cells"]):
+        return "PRIMARY_CONDITIONS_UNAVAILABLE"
     for name in protocol["primary_cells"]:
         effect = report["cells"][name]["contrasts"]["I-S/I-L"]["throughput_tok_s"]
         minimum = protocol["decision"]["minimum_win_fraction"]
@@ -174,10 +176,14 @@ def analyze(out, protocol, fixtures, arms):
             continue
         observed[case["id"]].append({**block, "arms": metrics})
     success = not invalid and not pending
+    skipped = protocol.get("skipped_loads", {})
+    if protocol.get("smt_skipped"):
+        skipped = skipped | {"smt-2x20": protocol["smt_skipped"]}
     report = {"status": "COMPLETE" if success else "INCOMPLETE", "profile": protocol["profile"],
               "primary_cells": protocol["primary_cells"], "primary_contrast": protocol["primary_contrast"],
               "expected_blocks": len(protocol["schedule"]), "complete_blocks": sum(map(len, observed.values())),
-              "invalid_or_partial": invalid, "cells": {name: summarize_case(observed[name], arms) for name in cases}}
+              "invalid_or_partial": invalid, "skipped_loads": skipped,
+              "cells": {name: summarize_case(observed[name], arms) for name in cases}}
     report["verdict"] = campaign_verdict(protocol, report)
     save(out / "results.json", report)
     lines = ["# 런타임과 커널 스케줄러의 네 구성 비교", "",
@@ -196,6 +202,25 @@ def analyze(out, protocol, fixtures, arms):
                                         *[f"{value:.2f}" if value is not None else "—" for value in absolute],
                                         effect_text]) + " |")
     lines += ["", "I-S/I-L은 같은 통합 런타임에서 스케줄러를 바꾼 효과다.",
+              "", "## 처리량의 구성별 비교", "",
+              "각 셀은 평균 변화율 [블록 부트스트랩 95% 구간]과 향상 블록 수다.", "",
+              "| 부하 | " + " | ".join(f"{a}/{b}" for a, b in COMPARISONS) + " |",
+              "|---|" + "---:|" * len(COMPARISONS)]
+    for name, cell in report["cells"].items():
+        cells = []
+        for a, b in COMPARISONS:
+            effect = cell["contrasts"][f"{a}/{b}"]["throughput_tok_s"]
+            if not effect["n"]:
+                cells.append("—")
+                continue
+            interval = effect["interval95_pct"]
+            bounds = f" [{interval[0]:+.2f}%, {interval[1]:+.2f}%]" if interval is not None else ""
+            cells.append(f"{effect['mean_pct']:+.2f}%{bounds} ({effect['positive']}/{effect['n']})")
+        lines.append("| " + " | ".join([name, *cells]) + " |")
+    if skipped:
+        lines.extend(["", "## 토폴로지 제약으로 생략한 조건", "",
+                      *[f"- {name} — {reason}" for name, reason in skipped.items()]])
+    lines += ["",
               "CPU초와 시간 지표의 변화율은 음수일 때 비용이 감소했다.",
               "상세 phase 지표, p95 토큰 간격, 실제 부하, 누락 및 모든 비교는 results.json에 기록했다."]
     (out / "result-summary.md").write_text("\n".join(lines) + "\n")

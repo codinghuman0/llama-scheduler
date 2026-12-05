@@ -8,7 +8,10 @@ if [[ ${1:-} == --help || ${1:-} == -h || $# == 0 ]]; then
 사용법: bash scripts/run-factorial-contention.sh <모드> [인자]
 
   prepare [--profile full|pilot] [--resources PROFILE] [--model FILE] [--baseline-repo FOLDER]
+          [--server-cpus LIST [--threads N] [--batch-threads N]] [--load-cpus LIST]
       동일한 원본·통합 서버와 스케줄러를 빌드하고 부하·실행 순서를 고정합니다.
+      --server-cpus는 자동 프로필 대신 공통 서버 CPU 범위를 지정합니다.
+      --load-cpus는 서버 범위 안에서 배경 부하 우선순위를 지정합니다.
   apps
       측정 전에 직접 닫아야 할 앱이나 충돌하는 프로세스를 표시합니다.
   smoke CAMPAIGN

@@ -1,118 +1,194 @@
-# llama-scheduler
+# LLM 추론 단계 인식 기반 CPU 스케줄링 최적화
 
-## NEW_A workspace and Intel experiments
+건국대학교 
+2026학년도 졸업프로젝트2 (3191) 3팀
 
-The preserved NEW_A runtime sources and research evidence are in
-[`new-a-workspace/`](new-a-workspace/). For Intel i5-1240P / Ubuntu, start with
-the [experiment guide](new-a-workspace/docs/INTEL_EXPERIMENT.ko.md),
-[local compatibility check](new-a-workspace/docs/INTEL_COMPATIBILITY_CHECK.ko.md),
-and [Codex troubleshooting handoff](new-a-workspace/docs/INTEL_CODEX_HANDOFF.ko.md).
-Model weights and compiled runtimes are excluded; the script rebuilds the pinned
-baseline and A for AVX2. This path uses the default Linux scheduler and does not
-load the archived BPF scheduler. The original base project documentation follows.
+김의찬, 박수언, 백창현, 주현상
 
-CPU-only llama.cpp semantic phase-aware `sched_ext` Base Project
 
-## 1. 프로젝트 소개
+## 개요
 
-`llama-scheduler`는 Linux `sched_ext`를 이용해 CPU-only LLM scheduling을 연구하기 위한 공통 Base Project다. 수정된 semantic `llama-server`가 inference 중의 `PREFILL`, `DECODE`, `MIXED`, `UNKNOWN` phase를 제공하고, PID-specific `uprobe`가 이 정보를 eBPF의 TGID별 phase state로 전달한다. `sched_ext` callback에서는 선택된 `llama-server` worker가 실제로 실행될 때의 phase를 관측할 수 있다.
+LLM의 추론 과정은 입력 토큰을 처리하는 Prefill 단계와 출력 토큰을 순차적으로 생성하는 Decode 단계로 구분됩니다. 두 단계는 연산량과 메모리 접근 방식에서 차이가 있으므로 서로 다른 최적화 정책을 적용할 수 있습니다.
 
-```text
-modified llama-server
-        |
-        | semantic phase marker
-        v
-      uprobe
-        |
-        v
- BPF phase state
-        |
-        v
- sched_ext callbacks
-```
+본 프로젝트에서는, 이러한 특성 차이를 활용하여 CPU 환경에서의 LLM 추론 성능을 향상시키고자 합니다. 이를 위하여, 기존 llama.cpp의 연산 자원 선택 방식을 분석하고, 추론 단계 인식, CPU 자원 관리 및 커널 수준의 스케줄링 구현을 프로젝트의 목표로 설정했습니다.
 
-현재 scheduler는 phase를 관측하고 계측할 뿐, CPU 선택, DSQ, queue order, vtime, slice 같은 scheduling 결정에는 phase를 사용하지 않는 neutral baseline이다. 따라서 성능을 개선하는 scheduling policy가 구현되었다거나 성능 향상이 입증되었다고 보지 않는다. 이 저장소는 팀원이 동일한 semantic phase 입력과 selected-child isolation 위에서 독립적인 policy 실험을 시작하기 위한 기반이다.
+### 기존 llama.cpp의 자원 선택 방식
 
-## 2. 현재 상태
+기존 llama.cpp는 `--threads`와 `--threads-batch` 플래그를 통해 Generation과 Batch에 사용할 스레드 수를 명시적으로 설정할 수 있습니다.
 
-| 항목 | 상태 |
-|---|---|
-| Semantic PREFILL/DECODE detection | 완료 |
-| PID-specific uprobe integration | 완료 |
-| sched_ext phase observation | 완료 |
-| selected-child isolation | 완료 |
-| reproducible setup/validation | 완료 |
-| phase-aware scheduling policy | 미구현 |
-| load-aware scheduling policy | 미구현 |
-| performance improvement evaluation | 미수행 |
+그러나 비교 대상으로 사용한 원본 llama.cpp의 CPU 연산 자원 선택 경로에서는 실제 추론 단계가 아닌 물리 ubatch의 토큰 수를 기준으로 두 자원을 선택합니다.
 
-즉, `phase-aware observability`는 구현되어 있지만 `phase-aware scheduling policy`는 아직 구현되어 있지 않다.
+| 추론 작업 | 물리 ubatch 토큰 수 | 선택 자원 |
+|---|---:|---|
+| 단일 요청 Prefill | 8 | Batch |
+| 단일 요청 Decode | 1 | Generation |
+| 8개 동시 요청 Decode | 8 | Batch |
 
-## 3. Codex에 전달할 프로젝트 설명
+코드 상이 아닌, 실제 실행에서도 8개 요청의 Decode 토큰이 하나의 ubatch로 처리되면서, Batch 자원이 선택되는 것을 확인했습니다.
 
-새 Codex 세션에는 아래 내용을 그대로 전달할 수 있다.
+이에 따라, 실제 추론 단계와 CPU 실행 환경을 고려할 수 있도록 기존 자원 선택 방식을 확장했습니다.
 
-```text
-이 저장소는 CPU-only llama.cpp inference를 위한 Linux sched_ext scheduler 연구의 Base Project다.
+## 제안하는 아키텍처
 
-modified llama-server가 semantic PREFILL/DECODE/MIXED/UNKNOWN phase를 제공하고,
-PID-specific uprobe를 통해 eBPF의 TGID별 phase state로 전달된다.
+본 프로젝트는 크게 llama.cpp 내부의 추론 최적화와 Linux 커널 수준의 스케줄링으로 구성됩니다.
 
-sched_ext callback에서는 실제 selected llama-server worker의 phase를 관측할 수 있다.
-현재 scheduling policy 자체는 phase 정보를 scheduling 결정에 사용하지 않는 neutral baseline이다.
 
-이 저장소를 수정할 때:
-- semantic phase input을 유지할 것
-- selected-child isolation을 유지할 것
-- llama-server workload는 normal user로 실행할 것
-- privileged loader만 root로 실행할 것
-- 한 번에 하나의 scheduling dimension만 변경할 것
-- baseline validation을 깨뜨리지 말 것
-- 성능 향상은 반복 실험 전에는 주장하지 말 것
-- 실험 변경은 가급적 experiment/<name> 브랜치에서 진행할 것
-```
+- 실제 Prefill / Decode / Mixed 단계 인식
+- 추론 단계 및 외부 CPU 부하에 따른 연산 자원 선택
+- CPU 아키텍처와 코어 구조를 고려한 자원 구성
+- 작업 스레드 관리 및 다중 요청 처리 개선
+- sched_ext를 활용한 CPU 작업 배치
 
-## 4. 빠른 설치
+## 구현 사항
 
-지원 경로는 `sched_ext`, kernel BTF, 실행 중인 kernel과 일치하는 headers를 갖춘 Ubuntu x86-64 환경이다.
+### 1. Phase 인식이 가능한 llama.cpp
+
+Prefill, Decode, Mixed 단계를 구분하고, 실제 추론 단계에 따라 Generation 또는 Batch 자원을 명시적으로 선택할 수 있도록 구현했습니다. Mixed의 경우, Prefill과 Decode가 번갈아서 나오거나, 전환되는 과정의 효율성을 개선하기 위해 만들어진 phase입니다.
+
+추론 단계 정보는 llama.cpp 내부의 연산 자원 선택과 외부 스케줄러 연동에 활용됩니다.
+
+### 2. CPU 자원 관리
+
+- 물리 코어, SMT, P-core 및 E-core 구조 탐지
+- CPU 구조에 따른 연산 자원 구성
+- 외부 CPU 경합 상태를 고려한 스레드 수 선택
+- Persistent Threadpool 및 작업 스레드 관리
+
+### 3. 다중 요청 최적화
+
+다중 요청 환경에서 새로운 Prefill 작업이 기존 Decode 작업의 진행을 지연시키는 문제를 완화하고자 했습니다.
+
+- cap128: 혼합 요청에서 추가되는 Prefill 토큰 수 제한
+- head64: 특정 혼합 요청 조건에서의 Prefill 및 CPU Attention 연산 최적화
+
+### 4. 커널 수준의 스케줄링
+
+Linux sched_ext를 이용하여 llama-server의 CPU 작업 배치를 제어할 수 있는 스케줄러를 구현했습니다.
+
+eBPF uprobe를 통해 llama.cpp의 추론 단계 정보를 전달하며, Intel 환경에서는 Prefill 작업의 P-core 우선 배치 정책을 구현했습니다.
+
+시스템 전체에 대한 영향을 제한하기 위해, Extensible scheduling class를 사용합니다.
+
+llama.cpp 이외의 다른 프로세스는 제한하지 않았습니다.
+
+## 지표 평가
+
+### 실험 환경
+
+| CPU | 물리 코어 | 논리 CPU |
+|---|---:|---:|
+| AMD Ryzen 5 5500U | 6 | 12 |
+| AMD Ryzen 5 5600G | 6 | 12 |
+| Intel Core i5-1240P | 12 (4P + 8E) | 16 |
+| Intel Core i7-12700H | 14 (6P + 8E) | 20 |
+
+- Model: DeepSeek-R1-Distill-Qwen-1.5B (Q4_K Medium)
+- CPU-only inference
+- 동시 요청 8개
+- 요청당 출력 64토큰
+- 외부 CPU 부하 조건 8종
+- 총 256개 대응 블록, 1,024회 실행 방문
+
+### 실험 설계
+
+llama.cpp의 개선 효과와 커널 스케줄러의 개선 효과를 구분하기 위해 다음 네 가지 조합을 비교했습니다.
+
+| | 기본 Linux | 자체 Neutral 스케줄러 |
+|---|---|---|
+| 원본 llama.cpp | B0-L | B0-S |
+| 통합 llama.cpp | I-L | I-S |
+
+최종 교차 실험의 자체 스케줄러는 추론 단계 정보를 배치 정책에 사용하지 않는 `neutral --no-phase` 구성이다.
+
+### llama.cpp 성능 비교
+
+기본 Linux 스케줄러를 유지하고 원본 llama.cpp와 통합 llama.cpp의 성능을 비교하였다.
+
+<!-- 통합 llama.cpp 상대 출력 처리량 히트맵 추가 -->
+
+| 평가 지표 | 평균 변화 |
+|---|---:|
+| Prefill 처리율 | +7.81% |
+| Decode 처리율 | +20.39% |
+| 전체 출력 처리량 | +15.29% |
+
+네 장비의 모든 실험 조건에서 통합 llama.cpp의 평균 출력 처리량이 증가하였으며, 256개 대응 블록 모두에서 원본보다 높은 처리량을 기록하였다.
+
+장비 및 부하 조건별 개선 범위는 10.89~18.71%이다.
+
+### 스케줄러 성능 비교
+
+동일한 통합 llama.cpp에서 기본 Linux 스케줄러와 자체 Neutral 스케줄러를 비교하였다.
+
+<!-- 자체 스케줄러 상대 출력 처리량 히트맵 추가 -->
+
+외부 부하가 없는 일부 AMD 환경에서는 기본 Linux와 유사한 처리량을 보였으나, 직접적인 CPU 경합 환경에서는 처리량이 크게 감소하였다.
+
+<!-- 자체 스케줄러 상대 CPU 효율 히트맵 추가 -->
+
+일부 AMD 환경에서는 단위 CPU 시간당 출력 토큰 수가 증가하였지만, 전체 처리량의 향상으로 이어지지는 않았다.
+
+## Installation & Usage
+
+### 실행 환경
+
+- Ubuntu x86-64
+- Git, Python 3.10 이상, CMake, GCC/G++
+- AVX2 지원 CPU
+- 커널 스케줄러 실험 시 sched_ext 및 BTF 지원 커널 필요
+
+### Clone 방법
 
 ```bash
-git clone https://github.com/codinghuman0/llama-scheduler.git
+git clone -b integration-v2 https://github.com/codinghuman0/llama-scheduler.git
 cd llama-scheduler
-
-./scripts/bootstrap_ubuntu.sh --install-deps
 ```
 
-bootstrap은 환경과 kernel capability를 검사하고, [config/versions.env](config/versions.env)에 고정된 semantic llama.cpp fork를 `.deps/llama.cpp-semantic`에 받아 CPU-only semantic server를 빌드한다. 이어서 scheduler와 BPF 구성 요소를 빌드하고 unprivileged tests를 실행한다.
+### CPU 추론 방법
 
-현재 고정된 semantic revision은 `5219055a578fd741e029e81fefef6f3a5695086d`다. bootstrap은 kernel을 변경하거나 scheduler를 load하지 않으며 GPU dependency와 model도 설치하지 않는다. 시스템 dependency가 이미 준비되어 있다면 `--install-deps` 없이 실행할 수 있다.
-
-## 5. Phase 연결 검증
-
-호환되는 CPU-runnable GGUF model을 준비한 뒤 normal user shell에서 실행한다.
+GGUF 모델 파일을 준비한 뒤 일반 사용자 계정에서 실행할 수 있습니다.
 
 ```bash
-./scripts/validate_phase.sh \
-    --model /path/to/model.gguf
+bash scripts/run-cpu-experiment.sh smoke /path/to/model.gguf
 ```
 
-이 검증은 semantic `llama-server -> uprobe -> BPF phase state -> sched_ext callback` 경로와 selected-child isolation을 한 번의 controlled inference로 확인한다. 내부적으로 `llama_scx_simple` loader만 `sudo`를 사용하며, `llama_scx_child`와 `llama-server`는 계속 normal-user process로 실행된다.
+| 실행 모드 | 설명 |
+|---|---|
+| `smoke` | 기본 Linux에서 CPU 추론 검증 |
+| `m4` | Prefill과 Decode의 혼합 요청 처리 검증 |
+| `prefill-linux` | 기본 Linux에서 추론 및 단계 전달 확인 |
+| `prepare` | 커널 스케줄러 실험 준비 |
+| `scx` | 자체 스케줄러 및 CPU 배치 정책 검증 |
+| `placement` | Linux, Neutral, Prefill-Pcore 비교 실험 |
 
-성공한 실행의 마지막에는 다음 결과와 run별 evidence directory가 출력된다.
+모델 파일과 빌드 결과물은 저장소에 포함되어 있지 않습니다.
 
-```text
-semantic_acceptance=PASS
-result_dir=/absolute/path/to/result
-```
+세부 실행 방법 및 실험 기록은 별도 기술 문서에 기록되어 있습니다.
 
-GGUF model은 이 저장소에 포함되지 않으며 validation script가 자동으로 다운로드하지도 않는다.
+## 한계점 및 향후 연구
 
-## 6. 실험 시작
+통합 llama.cpp의 성능 향상은 AMD와 Intel 환경에서 확인하였으나, 자체 커널 스케줄러의 일관된 처리량 향상은 확보하지 못했습니다.
 
-먼저 위 validation이 통과하는지 확인한 뒤 별도 브랜치를 만든다.
+직접 CPU 경합에서 나타난 성능 저하는, Extensible class의 사용으로 인한 우선순위 차이와 관련이 있을 가능성을 제시합니다. 다만 구체적인 CPU 배정 대기 및 스레드 동기화 비용은 추가 분석이 필요합니다.
 
-```bash
-git checkout -b experiment/<name>
-```
+- CPU 경합 환경에서의 스케줄러 정책 개선
+- 개별 런타임 최적화 기법의 성능 기여도 분석
+- 기존 Linux의 nice 및 CPU affinity 정책과 비교
 
-초기에는 `CPU selection`, `SMT avoidance`, `migration policy`, `DSQ policy`, `phase-dependent slice`, `load-aware scheduling` 중 하나처럼 한 번에 하나의 scheduling dimension만 변경한다. baseline validation과 semantic phase 입력을 유지하고, 반복 실험 전에는 성능 향상을 주장하지 않는다. 실험 원칙과 기록 항목은 [docs/EXPERIMENT_GUIDE.md](docs/EXPERIMENT_GUIDE.md)를 참고한다.
+## 팀원별 담당 요약
+
+졸업프로젝트 3팀
+
+| 이름 | 담당 내용 |
+|---|---|
+| 김의찬 | CPU 구조 인식, 자원 구성 및 CPU 작업 배치 |
+| 박수언 | Intel 환경의 Prefill P-core 우선 배치 정책 |
+| 백창현 | 외부 CPU 부하 기반 연산 자원 선택 및 실행 효율 개선 |
+| 주현상 | 추론 단계 인식, Threadpool 관리 및 다중 요청 최적화 |
+
+## 참고 문헌 및 원본 llama.cpp 저장소
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)
+- [Linux Kernel Documentation - sched_ext](https://docs.kernel.org/scheduler/sched-ext.html)
+- [Prefill and Decode in Concurrent LLM Requests](https://huggingface.co/blog/tngtech/llm-performance-prefill-decode-concurrent-requests)
+- [llama.cpp Issue #21266 - Disaggregated Prefill/Decode](https://github.com/ggml-org/llama.cpp/issues/21266)

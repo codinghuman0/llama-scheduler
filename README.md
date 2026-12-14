@@ -206,12 +206,13 @@ bash scripts/run-cpu-experiment.sh smoke /path/to/model.gguf
 
 졸업프로젝트 3팀
 
-| 이름 | 담당 내용 |
-|---|---|
-| 김의찬 | CPU 구조 인식, 자원 구성 및 CPU 작업 배치 |
-| 박수언 | Intel 환경의 Prefill P-core 우선 배치 정책 |
-| 백창현 | 외부 CPU 부하 기반 연산 자원 선택 및 실행 효율 개선 |
-| 주현상 | 추론 단계 인식, Threadpool 관리 및 다중 요청 최적화 |
+| 이름 | 담당 내용 | Github 저장소 |
+|---|---|---|
+| 김의찬 | CPU 구조 인식, 자원 구성 및 CPU 작업 배치 | https://github.com/euichan0418/new-a-llm-scheduler |
+| 박수언 | Intel 환경의 Prefill P-core 우선 배치 정책 | https://github.com/sueon00/PA-IPP-LLM-Scheduler |
+| 백창현 | 외부 CPU 부하 기반 연산 자원 선택 및 실행 효율 개선 | (현재 저장소) |
+| 주현상 | 추론 단계 인식, Threadpool 관리 및 다중 요청 최적화 | https://github.com/hsju2021/llama.cpp-fork |
+
 
 ## 참고 문헌 및 원본 llama.cpp 저장소
 

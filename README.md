@@ -1,9 +1,9 @@
 # LLM 추론 단계 인식 기반 CPU 스케줄링 최적화
 
-건국대학교 
-2026학년도 졸업프로젝트2 (3191) 3팀
+건국대학교 컴퓨터공학부 2026학년도 졸업프로젝트(3191) 결과물
 
-김의찬, 박수언, 백창현, 주현상
+
+3팀 김의찬, 박수언, 백창현, 주현상
 
 
 ## 개요
@@ -104,7 +104,23 @@ llama.cpp의 개선 효과와 커널 스케줄러의 개선 효과를 구분하�
 
 기본 Linux 스케줄러를 유지하고 원본 llama.cpp와 통합 llama.cpp의 성능을 비교한 결과입니다.
 
-<!-- 통합 llama.cpp 상대 출력 처리량 히트맵 추가 -->
+#### Prefill token/s 변화
+
+(기준 : 원본 llama.cpp가 100일 경우)
+
+<img width="851" height="341" alt="unnamed" src="https://github.com/user-attachments/assets/051ef52d-4d07-4ae6-970b-bf75fb748acb" />
+
+#### Decode token/s 변화
+
+(기준 : 원본 llama.cpp가 100일 경우)
+
+<img width="852" height="340" alt="unnamed (2)" src="https://github.com/user-attachments/assets/89b1aa7d-53d4-4249-9b09-dfaf93b397a1" />
+
+#### 같은 시간 동안 처리하는 전체 토큰 변화
+
+(기준 : 원본 llama.cpp가 100일 경우)
+
+<img width="848" height="354" alt="unnamed (1)" src="https://github.com/user-attachments/assets/51800311-8afa-4169-bf58-d2832ae484ac" />
 
 | 평가 지표 | 평균 변화 |
 |---|---:|
@@ -112,21 +128,34 @@ llama.cpp의 개선 효과와 커널 스케줄러의 개선 효과를 구분하�
 | Decode 처리율 | +20.39% |
 | 전체 출력 처리량 | +15.29% |
 
-네 장비의 모든 실험 조건에서 통합 llama.cpp의 평균 출력 처리량이 증가하였으며, 256개 대응 블록 모두에서 원본보다 높은 처리량을 기록했습니다.
+
+네 장비의 모든 실험 조건에서 통합 llama.cpp의 평균 출력 처리량이 증가하였으며, 모든 실험 조건에서 원본보다 높은 처리량을 기록했습니다.
 
 ### 스케줄러 성능 비교
 
 동일한 통합 llama.cpp에서 기본 Linux 스케줄러와 자체 Neutral 스케줄러를 비교했습니다.
 
-<!-- 자체 스케줄러 상대 출력 처리량 히트맵 추가 -->
+
+#### 같은 CPU Time 동안 처리하는 토큰 수의 변화
+
+(기준 : 원본 Linux 스케줄러가 100일 경우)
+
+<img width="854" height="345" alt="unnamed (3)" src="https://github.com/user-attachments/assets/d8590cfa-8e34-4c35-8e31-9204ee5a060c" />
+
 
 외부 부하가 없는 일부 AMD 환경에서는 기본 Linux와 유사한 처리량을 보였으나, 직접적인 CPU 경합 환경에서는 처리량이 크게 감소하는 모습을 보였습니다.
 
-<!-- 자체 스케줄러 상대 CPU 효율 히트맵 추가 -->
+
+#### 같은 시간 동안 처리하는 토큰의 양 변화
+
+(기준 : 원본 Linux 스케줄러가 100일 경우)
+
+<img width="855" height="350" alt="unnamed (4)" src="https://github.com/user-attachments/assets/b6b0952e-b7c3-4aaa-9447-d73ed18a76e1" />
+
 
 일부 AMD 환경에서는 단위 CPU 시간당 출력 토큰 수가 증가하였지만, 전체 처리량의 향상으로 이어지지는 않았습니다.
 
-## Installation & Usage
+## 설치 및 실제 실행 방법
 
 ### 실행 환경
 
